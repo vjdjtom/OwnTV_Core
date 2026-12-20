@@ -342,7 +342,7 @@ class DownloadEngine(
         id: Long,
         d: DownloadEntity,
         target: MediaTarget,
-        onProgress: (DownloadProgress) -> Unit,
+        onProgress: (DownloadProgress) -> Unit, restarted: Boolean = false,
     ): Boolean {
         // Resolve at download-start time, fresh every attempt — the row keeps the stored cmd as the
         // item's identity; only this attempt's HTTP request sees the minted URL. A resolve failure
@@ -351,7 +351,7 @@ class DownloadEngine(
         val busyKey = resolved.sourceId?.takeIf { resolved.maxConnections == 1 }
         busyKey?.let { _singleStreamBusy.value = _singleStreamBusy.value + it }
         try {
-            val existing = DownloadResume.resumeOffset(target)
+            val existing = if (restarted) 0L else DownloadResume.resumeOffset(target)
             // Asking for `bytes=0-` even for a fresh file is what tells us whether the server can
             // serve pieces: a 206 with the full size says yes.
             val first = transferClient(resolved).newCall(request(resolved, existing, null)).execute()
@@ -359,18 +359,18 @@ class DownloadEngine(
                 // 416 on a resume = our Range starts at/after the end of the resource — the file already
                 // holds every byte the server has (a completed download whose COMPLETED write was lost to
                 // a crash/disconnect). Without this, the retry loop would mark a finished file FAILED.
-                if (first.code == 416 && existing > 0) {
+                if (first.code == 416 && existing > 0 && !restarted && d.totalBytes > 0 && existing != d.totalBytes) { first.close(); target.openOutput(false).close(); return attemptDownload(id, d.copy(totalBytes = 0), target, onProgress, true) }; if (first.code == 416 && existing > 0) {
                     completeDownload(d, existing)
                     return true
                 }
                 if (!first.isSuccessful) throw DownloadFailure(DownloadReasons.ofHttp(first.code), first.code)
-                val total = totalOf(first)
+                val total = totalOf(first); if (existing > 0 && !restarted && d.totalBytes > 0 && total != null && total != d.totalBytes) { first.close(); target.openOutput(false).close(); return attemptDownload(id, d.copy(totalBytes = total), target, onProgress, true) }
                 // The server serves byte ranges and there is enough left to be worth sharing out.
                 if (first.code == 206 && total != null && total - existing >= MIN_SPLIT_BYTES) {
                     first.close()
                     return runBlocks(id, d, target, existing, total, resolved, onProgress)
                 }
-                return streamWhole(id, d, target, first, existing, onProgress)
+                return streamWhole(id, d, target, first, if (first.code == 200) 0L else existing, onProgress)
             } finally {
                 first.close()
             }
@@ -386,7 +386,7 @@ class DownloadEngine(
         target: MediaTarget,
         resp: Response,
         existing: Long,
-        onProgress: (DownloadProgress) -> Unit,
+        onProgress: (DownloadProgress) -> Unit, restarted: Boolean = false,
     ): Boolean {
         val body = resp.body
         val append = resp.code == 206 && existing > 0 // server honoured the Range
@@ -437,7 +437,7 @@ class DownloadEngine(
         existing: Long,
         total: Long,
         resolved: Resolved,
-        onProgress: (DownloadProgress) -> Unit,
+        onProgress: (DownloadProgress) -> Unit, restarted: Boolean = false,
     ): Boolean = coroutineScope {
         val ready = ConcurrentHashMap<Long, ByteArray>()
         val retry = java.util.concurrent.ConcurrentLinkedDeque<Long>()
